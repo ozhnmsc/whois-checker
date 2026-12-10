@@ -105,7 +105,11 @@ async function viaWhois(domain) {
   }
 
   const raw = await whoisQuery(server, domain);
-  const notFound = /no match|not found|no data found|no entries found|status:\s*free|available/i.test(raw);
+  // "available" is only trusted outside comment lines (% or #), where registries
+  // put legal text: EURid's (.eu) disclaimer says "still available" in every reply.
+  const body = raw.split("\n").filter((l) => !/^\s*[%#]/.test(l)).join("\n");
+  const notFound = /no match|not found|no data found|no entries found|do not have an entry/i.test(raw)
+    || /status:[ \t]*(free|available)|is available|^[ \t]*available\b/im.test(body);
   const created = pick(raw, [
     /Creation Date\.*:[ \t]*(.+)/i, /Created On\.*:[ \t]*(.+)/i, /Created\.*:[ \t]*(.+)/i,
     /Registered on\.*:[ \t]*(.+)/i, /Registration Time\.*:[ \t]*(.+)/i, /registered\.*:[ \t]*(.+)/i,
@@ -123,7 +127,10 @@ async function viaWhois(domain) {
       /Registry Expiry Date\.*:[ \t]*(.+)/i, /Expiration Date\.*:[ \t]*(.+)/i, /Expires On\.*:[ \t]*(.+)/i,
       /Expires\.*:[ \t]*(.+)/i, /Expiry date\.*:[ \t]*(.+)/i, /paid-till\.*:[ \t]*(.+)/i,
     ])),
-    registrar: pick(raw, [/Registrar\.*:[ \t]*(.+)/i, /Organization Name[ \t]*:[ \t]*(.+)/i]),
+    registrar: pick(raw, [
+      /Registrar:[ \t]*\r?\n[ \t]+Name:[ \t]*(.+)/i, // .eu: name on the next line
+      /Registrar\.*:[ \t]*(.+)/i, /Organization Name[ \t]*:[ \t]*(.+)/i,
+    ]),
     status: [],
     nameservers: [],
     source: `WHOIS (${server})`,
