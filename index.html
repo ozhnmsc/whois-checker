@@ -55,6 +55,7 @@
   td.clip { max-width:240px; overflow:hidden; text-overflow:ellipsis; }
   .pill { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid currentColor; }
   .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); } .muted { color:var(--muted); }
+  .approx { color:var(--muted); font-size:11px; margin-left:4px; }
   .empty { padding:28px; text-align:center; color:var(--muted); }
 </style>
 </head>
@@ -126,14 +127,22 @@ const STRINGS = {
       WHOIS, with the right server found through IANA's public list. Extensions without RDAP, such as
       .tr (TRABİS), are queried over classic WHOIS instead. The Source column shows which method answered.
       Results may be cached for up to an hour; "Checked at" always shows when the registry
-      actually answered, in your local time (UTC in CSV).`,
+      actually answered, in your local time (UTC in CSV).
+      <br><br><strong>"≈ … approx." dates:</strong> some registries don't publish a registration date
+      (.al has no public WHOIS at all). In that case the Registered column shows when the domain was
+      <em>first seen</em> by the <a href="https://web.archive.org/" target="_blank" rel="noopener">Internet Archive's Wayback Machine</a>.
+      The domain is at least that old, but it may have been registered earlier, since sites are not
+      archived right away. Age is then shown with "≥" as a minimum.`,
     count: (n, max) => `${n} / ${max} domains`,
     tooMany: (n, max) => `${n} domains: the limit is ${max} per check`,
     xlsxFailed: "Excel export could not be loaded. Try again or use CSV.",
     th_domain: "Domain", th_state: "Status", th_created: "Registered", th_age: "Age",
     th_expires: "Expires", th_left: "Days left", th_registrar: "Registrar", th_source: "Source", th_checked: "Checked at",
     empty: "No results yet.",
-    registered: "Registered", available: "Not registered", error: "Error",
+    registered: "Registered", available: "Not registered", error: "Error", unknown: "Unknown",
+    noWhois: "This registry has no public WHOIS, so registration can't be checked.",
+    approx: "approx.", approxTip: "Active since (approx.): first Wayback Machine capture, not the registry's date",
+    th_since: "Active since (approx.)",
     yrs: "yrs",
     progress: (d, n) => `${d} / ${n} checked`,
     done: (n) => `Done: ${n} domains`,
@@ -150,14 +159,22 @@ const STRINGS = {
       yapılır; doğru sunucu IANA'nın herkese açık listesinden bulunur. RDAP desteği olmayan uzantılar,
       örneğin .tr (TRABİS), klasik WHOIS ile sorgulanır. Hangi yöntemin kullanıldığı Kaynak sütununda
       görünür. Sonuçlar en fazla bir saat önbellekte tutulabilir; "Sorgu zamanı" her zaman kayıt
-      otoritesinin gerçekten yanıt verdiği anı yerel saatinizle gösterir (CSV'de UTC).`,
+      otoritesinin gerçekten yanıt verdiği anı yerel saatinizle gösterir (CSV'de UTC).
+      <br><br><strong>"≈ … yaklaşık" tarihler:</strong> bazı kayıt otoriteleri kayıt tarihini yayımlamaz
+      (.al uzantısının herkese açık WHOIS'i hiç yoktur). Bu durumda Kayıt tarihi sütunu, alan adının
+      <a href="https://web.archive.org/" target="_blank" rel="noopener">Internet Archive Wayback Machine</a> tarafından
+      <em>ilk görüldüğü</em> tarihi gösterir. Alan adı en az bu kadar eskidir; ancak siteler hemen arşivlenmediği için
+      daha önce kaydedilmiş olabilir. Bu durumda yaş, en az değer olarak "≥" ile gösterilir.`,
     count: (n, max) => `${n} / ${max} alan adı`,
     tooMany: (n, max) => `${n} alan adı: tek seferde en fazla ${max} kontrol edilebilir`,
     xlsxFailed: "Excel dışa aktarma yüklenemedi. Tekrar deneyin ya da CSV kullanın.",
     th_domain: "Alan adı", th_state: "Durum", th_created: "Kayıt tarihi", th_age: "Yaş",
     th_expires: "Bitiş tarihi", th_left: "Kalan gün", th_registrar: "Kayıt şirketi", th_source: "Kaynak", th_checked: "Sorgu zamanı",
     empty: "Henüz sonuç yok.",
-    registered: "Kayıtlı", available: "Kayıtlı değil", error: "Hata",
+    registered: "Kayıtlı", available: "Kayıtlı değil", error: "Hata", unknown: "Bilinmiyor",
+    noWhois: "Bu kayıt otoritesinin herkese açık WHOIS'i yok; kayıt durumu kontrol edilemiyor.",
+    approx: "yaklaşık", approxTip: "Yaklaşık aktiflik tarihi: Wayback Machine'deki ilk kayıt, kayıt otoritesinin tarihi değil",
+    th_since: "Aktif olduğu tarih (yaklaşık)",
     yrs: "yıl",
     progress: (d, n) => `${d} / ${n} kontrol edildi`,
     done: (n) => `Tamamlandı: ${n} alan adı`,
@@ -235,33 +252,39 @@ const dayMs = 86400000;
 
 function enrich(r) {
   const c = parseDate(r.created), e = parseDate(r.expires);
+  const since = c ? null : parseDate(r.activeSince); // approximate, only when no real date
+  const start = c || since;
   const now = Date.now();
   return {
     ...r,
-    createdD: c, expiresD: e, checkedD: parseDate(r.queriedAt),
-    age: c ? (now - c) / dayMs / 365.25 : null,
+    createdD: c, sinceD: since, expiresD: e, checkedD: parseDate(r.queriedAt),
+    age: start ? (now - start) / dayMs / 365.25 : null,
     left: e ? Math.floor((e - now) / dayMs) : null,
-    state: r.error ? "error" : r.registered === false ? "available" : "registered",
+    state: r.error ? "error" : r.registered === false ? "available" : r.registered === null ? "unknown" : "registered",
   };
 }
 
 function render() {
   const rows = [...results];
   if (sortKey) rows.sort((a, b) => {
-    const va = a[sortKey + "D"] ?? a[sortKey], vb = b[sortKey + "D"] ?? b[sortKey];
+    const val = (r) => sortKey === "created" ? (r.createdD ?? r.sinceD) : (r[sortKey + "D"] ?? r[sortKey]);
+    const va = val(a), vb = val(b);
     if (va == null) return 1; if (vb == null) return -1;
     return (va > vb ? 1 : va < vb ? -1 : 0) * sortDir;
   });
   $("rows").innerHTML = rows.length ? rows.map((r) => {
     const st = r.state === "registered" ? `<span class="pill ok">${t("registered")}</span>`
              : r.state === "available" ? `<span class="pill warn">${t("available")}</span>`
+             : r.state === "unknown" ? `<span class="pill muted" title="${esc(t("noWhois") + (r.registryInfo ? " " + r.registryInfo : ""))}">${t("unknown")}</span>`
              : `<span class="pill bad" title="${esc(r.error)}">${t("error")}</span>`;
     const leftCls = r.left == null ? "muted" : r.left < 30 ? "bad" : r.left < 90 ? "warn" : "";
     return `<tr>
       <td><strong>${esc(r.domain)}</strong></td>
       <td>${st}</td>
-      <td class="num">${fmt(r.createdD)}</td>
-      <td class="num">${r.age != null ? r.age.toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " " + t("yrs") : "—"}</td>
+      <td class="num">${r.sinceD
+        ? `<span title="${esc(t("approxTip"))}">≈ ${fmt(r.sinceD)}<span class="approx">${t("approx")}</span></span>`
+        : fmt(r.createdD)}</td>
+      <td class="num">${r.age != null ? (r.sinceD ? "≥ " : "") + r.age.toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " " + t("yrs") : "—"}</td>
       <td class="num">${fmt(r.expiresD)}</td>
       <td class="num ${leftCls}">${r.left ?? "—"}</td>
       <td class="clip" title="${esc(r.registrar)}">${esc(r.registrar || "—")}</td>
@@ -328,10 +351,10 @@ document.querySelectorAll("th").forEach((th) => th.onclick = () => {
 });
 
 $("csv").onclick = () => {
-  const head = ["domain","status","registered","expires","days_left","registrar","source","checked_at_utc","error"];
+  const head = ["domain","status","registered","active_since_approx","expires","days_left","registrar","source","checked_at_utc","error"];
   const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
   const lines = [head.join(",")].concat(results.map((r) => [
-    r.domain, r.state, fmt(r.createdD), fmt(r.expiresD), r.left, r.registrar, r.source, r.queriedAt, r.error
+    r.domain, r.state, fmt(r.createdD), fmt(r.sinceD), fmt(r.expiresD), r.left, r.registrar, r.source, r.queriedAt, r.error
   ].map(q).join(",")));
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
@@ -364,16 +387,16 @@ const excelDateTime = (d) => d
 $("xlsx").onclick = async () => {
   let XLSX;
   try { XLSX = await loadXlsx(); } catch { $("progress").textContent = t("xlsxFailed"); return; }
-  const keys = ["domain", "state", "created", "age", "expires", "left", "registrar", "source", "checked"];
+  const keys = ["domain", "state", "created", "since", "age", "expires", "left", "registrar", "source", "checked"];
   const rows = results.map((r) => [
-    r.domain, t(r.state), excelDate(r.createdD),
+    r.domain, t(r.state), excelDate(r.createdD), excelDate(r.sinceD),
     r.age != null ? Math.round(r.age * 10) / 10 : null,
     excelDate(r.expiresD), r.left, r.registrar || null, r.source || null,
     excelDateTime(r.checkedD), r.error || null,
   ]);
   const head = keys.map((k) => t("th_" + k) + (k === "checked" ? ` (${utcOffset()})` : "")).concat(t("error"));
   const ws = XLSX.utils.aoa_to_sheet([head, ...rows]);
-  ws["!cols"] = [28, 14, 12, 8, 12, 10, 34, 26, 26, 30].map((wch) => ({ wch }));
+  ws["!cols"] = [28, 14, 12, 22, 8, 12, 10, 34, 26, 26, 30].map((wch) => ({ wch }));
   ws["!autofilter"] = { ref: ws["!ref"] };
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, t("sheet"));

@@ -1,6 +1,8 @@
 // API handler: GET /api/whois?domain=example.com
 // Tries RDAP first (structured JSON), then falls back to classic WHOIS on port 43
-// for TLDs without RDAP (e.g. some ccTLDs like .tr).
+// for TLDs without RDAP (e.g. some ccTLDs like .tr). When neither gives a
+// registration date (e.g. .al has no public WHOIS at all), the earliest Wayback
+// Machine snapshot is returned as an approximate "active since" date.
 import net from "node:net";
 
 let bootstrapCache = null;
@@ -96,7 +98,11 @@ async function viaWhois(domain) {
   const tld = domain.split(".").pop();
   const iana = await whoisQuery("whois.iana.org", tld);
   const server = pick(iana, [/^whois:[ \t]*(\S+)/im]);
-  if (!server) throw new Error("No WHOIS server for this TLD");
+  if (!server) {
+    // Registry has no public WHOIS: we can't tell if the domain is registered.
+    const info = iana.match(/^remarks:[ \t]*(https?:\/\/\S+)/im)?.[1] || null;
+    return { domain, registered: null, noWhois: true, registryInfo: info, status: [], nameservers: [], source: "None" };
+  }
 
   const raw = await whoisQuery(server, domain);
   const notFound = /no match|not found|no data found|no entries found|status:\s*free|available/i.test(raw);
@@ -125,6 +131,20 @@ async function viaWhois(domain) {
   };
 }
 
+// Earliest Wayback Machine capture of the domain's homepage (http/https, with
+// or without www). The CDX index is sorted oldest first, so limit=1 gives the
+// first capture. matchType=domain would include subpages and subdomains, but
+// takes 20-30 s per query, so only the homepage is checked.
+// Returns an ISO date, null when there are no captures, or throws on failure.
+async function waybackFirstSeen(domain) {
+  const url = `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(domain)}&fl=timestamp&limit=1`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error(`Wayback HTTP ${r.status}`);
+  const ts = (await r.text()).trim().split("\n")[0];
+  const m = ts.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z` : null;
+}
+
 function normalize(input) {
   let d = String(input || "").trim().toLowerCase();
   d = d.replace(/^https?:\/\//, "").replace(/^www\./, "").split(/[/?#:]/)[0];
@@ -145,10 +165,24 @@ export default async function handler(req, res) {
     let result = null;
     try { result = await viaRdap(domain); } catch { /* fall through */ }
     if (!result) result = await viaWhois(domain);
+
+    // No registration date from the registry: fall back to the first archive capture.
+    let fallbackFailed = false;
+    if (!result.created && result.registered !== false) {
+      try {
+        result.activeSince = await waybackFirstSeen(domain);
+        if (result.noWhois && result.activeSince) result.source = "Wayback Machine";
+      } catch {
+        fallbackFailed = true;
+      }
+    }
+
     const body = { ...result, queriedAt };
-    resultCache.delete(domain);
-    resultCache.set(domain, { at: Date.now(), body });
-    if (resultCache.size > CACHE_MAX) resultCache.delete(resultCache.keys().next().value);
+    if (!fallbackFailed) {
+      resultCache.delete(domain);
+      resultCache.set(domain, { at: Date.now(), body });
+      if (resultCache.size > CACHE_MAX) resultCache.delete(resultCache.keys().next().value);
+    }
     return res.status(200).json(body);
   } catch (e) {
     return res.status(200).json({ domain, error: e.message, queriedAt });
